@@ -179,9 +179,10 @@ export async function startHttpServer(opts: StartOptions): Promise<RunningServer
 	await listen(httpServer, opts.port ?? 0, '127.0.0.1')
 	const address = httpServer.address()
 	const port = typeof address === 'object' && address ? address.port : opts.port ?? 0
-	// Tool URLs and the canvas bootstrap use this name. A numeric loopback
-	// address is what the VPN forwards to its own proxy.
-	origin = `http://localhost:${port}`
+	// Advertise the address family the client can dial without DNS. The name
+	// localhost is often ::1 first, and a proxy that only owns 127.0.0.1:8791
+	// leaves that IPv6 socket empty.
+	origin = `http://127.0.0.1:${port}`
 	// localhost often resolves to ::1 first. A v4-only socket makes that
 	// connection fail, and the client dials again.
 	let v6Listening = false
@@ -293,17 +294,7 @@ function publicOrigin(req: Request, fallback: string) {
 	const host = forwarded(req, 'x-forwarded-host') || req.get('host')
 	if (!host) return fallback
 	const proto = forwarded(req, 'x-forwarded-proto') || 'http'
-	// VPN bypass lists include the name localhost and still send 127.0.0.1
-	// and ::1 into the proxy. The canvas then opens its socket on an address
-	// the proxy drops, and the page reconnects.
-	return `${proto}://${loopbackName(host)}`
-}
-
-function loopbackName(host: string) {
-	if (host.startsWith('127.0.0.1')) return `localhost${host.slice('127.0.0.1'.length)}`
-	if (host === '[::1]') return 'localhost'
-	if (host.startsWith('[::1]:')) return `localhost${host.slice('[::1]'.length)}`
-	return host
+	return `${proto}://${host}`
 }
 
 function loadBuiltCanvas(): string {
