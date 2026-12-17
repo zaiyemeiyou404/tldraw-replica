@@ -1,3 +1,4 @@
+import { randomUUID } from 'node:crypto'
 import { createServer as createHttpServer, type IncomingMessage, type Server } from 'node:http'
 import type { Duplex } from 'node:stream'
 import { readFileSync, existsSync } from 'node:fs'
@@ -135,14 +136,16 @@ export async function startHttpServer(opts: StartOptions): Promise<RunningServer
 	// comment stream still ends — the proxy in front of 8791 closes it after
 	// the first chunk — so the client reconnects. 405 is the status both
 	// Codex and the TypeScript client treat as "no SSE, do not retry".
-	// POST is one JSON body. Echo Mcp-Session-Id only when the client sent it.
+	// POST is one JSON body. initialize always returns one Mcp-Session-Id.
+	// Later responses echo that id only when the client sends it back, so a
+	// client that omits the header does not see a new id on every call.
 	app.post('/mcp', async (req, res) => {
 		const mcp = createMcpServer(host)
 		const transport = new NodeStreamableHTTPServerTransport({
 			sessionIdGenerator: undefined,
 			enableJsonResponse: true,
 		})
-		echoSessionId(res, sessionIdFor(req))
+		echoSessionId(res, sessionForRequest(req))
 		res.on('close', () => {
 			transport.close().catch(() => {})
 			mcp.close().catch(() => {})
@@ -260,6 +263,20 @@ function sessionIdFor(req: Request): string | undefined {
 	const raw = req.headers['mcp-session-id']
 	const value = (Array.isArray(raw) ? raw[0] : raw)?.trim()
 	return value || undefined
+}
+
+function sessionForRequest(req: Request): string | undefined {
+	const incoming = sessionIdFor(req)
+	if (incoming) return incoming
+	return isInitialize(req.body) ? randomUUID() : undefined
+}
+
+function isInitialize(body: unknown): boolean {
+	const messages = Array.isArray(body) ? body : [body]
+	return messages.some((message) => {
+		if (!message || typeof message !== 'object') return false
+		return (message as { method?: unknown }).method === 'initialize'
+	})
 }
 
 function echoSessionId(res: Response, sessionId: string | undefined) {

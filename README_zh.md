@@ -103,7 +103,7 @@ Hermes 和 Cursor 一样，画布要在浏览器里打开 `open_board` 返回的
 
 ## 传输
 
-- **streamable HTTP**：`POST http://127.0.0.1:8787/mcp`。不使用 8791，那是代理端口。服务不保存会话。`GET` 和 `DELETE` 返回 405。POST 只在客户端自己带了 `Mcp-Session-Id` 时原样回显。`initialize` 不宣告 `listChanged`。响应体是 JSON。
+- **streamable HTTP**：`POST http://127.0.0.1:8787/mcp`。不使用 8791，那是代理端口。`initialize` 返回一个 `Mcp-Session-Id`，之后只在客户端把同一个 id 带回来时原样回显，不会每次换一个新的。`GET` 和 `DELETE` 返回 405。`initialize` 不宣告 `listChanged`。响应体是 JSON。
 - **stdio**：`node dist/cli.js stdio` 或 `npm run start:stdio`。stdio 进程同时在本机起 HTTP，用来提供画布和 WebSocket。日志在 stderr。
 
 画布资源 URI 是 `ui://tldraw/canvas.html`，MIME 为 `text/html;profile=mcp-app`。侧栏里可以请求 inline、pip、fullscreen。

@@ -102,7 +102,7 @@ test('DELETE /mcp is 405', async () => {
 	}
 })
 
-test('POST does not mint a session id, and echoes one the client already sent', async () => {
+test('initialize returns one session id and later calls do not replace it', async () => {
 	const { dir, server } = await start()
 	try {
 		const init = await fetch(`${server.origin}/mcp`, {
@@ -121,7 +121,8 @@ test('POST does not mint a session id, and echoes one the client already sent', 
 		})
 		assert.equal(init.status, 200)
 		assert.match(init.headers.get('content-type') ?? '', /^application\/json/)
-		assert.equal(init.headers.get('mcp-session-id'), null)
+		const sessionId = init.headers.get('mcp-session-id')
+		assert.match(sessionId ?? '', /^[0-9a-f-]{36}$/)
 		const body = (await init.json()) as {
 			result: {
 				serverInfo: { name: string }
@@ -144,6 +145,20 @@ test('POST does not mint a session id, and echoes one the client already sent', 
 		assert.equal(listed.status, 200)
 		assert.equal(listed.headers.get('mcp-session-id'), null)
 		await listed.text()
+
+		const continued = await fetch(`${server.origin}/mcp`, {
+			method: 'POST',
+			headers: {
+				accept: ACCEPT,
+				'content-type': 'application/json',
+				'mcp-session-id': sessionId ?? '',
+				'mcp-protocol-version': '2025-11-25',
+			},
+			body: JSON.stringify({ jsonrpc: '2.0', id: 3, method: 'tools/list', params: {} }),
+		})
+		assert.equal(continued.status, 200)
+		assert.equal(continued.headers.get('mcp-session-id'), sessionId)
+		await continued.text()
 
 		const echoed = await fetch(`${server.origin}/mcp`, {
 			method: 'POST',
@@ -171,7 +186,7 @@ test('Codex can initialize again after the previous client closes', async () => 
 			const transport = new StreamableHTTPClientTransport(new URL(`${server.origin}/mcp`))
 			clients.push(client)
 			await client.connect(transport)
-			assert.equal(transport.sessionId, undefined)
+			assert.match(transport.sessionId ?? '', /^[0-9a-f-]{36}$/)
 			const listed = await client.listTools()
 			assert.ok(listed.tools.some((tool) => tool.name === 'search_boards'))
 		}
