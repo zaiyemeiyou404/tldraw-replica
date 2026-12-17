@@ -1,4 +1,5 @@
-import { createServer as createHttpServer, type Server } from 'node:http'
+import { createServer as createHttpServer, type IncomingMessage, type Server } from 'node:http'
+import type { Duplex } from 'node:stream'
 import { readFileSync, existsSync } from 'node:fs'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -160,8 +161,9 @@ export async function startHttpServer(opts: StartOptions): Promise<RunningServer
 	app.delete('/mcp', methodNotAllowed)
 
 	const httpServer = createHttpServer(app)
+	const v6Server = createHttpServer(app)
 	const wss = new WebSocketServer({ noServer: true })
-	httpServer.on('upgrade', (request, socket, head) => {
+	const onUpgrade = (request: IncomingMessage, socket: Duplex, head: Buffer) => {
 		const url = new URL(request.url ?? '/', origin)
 		if (!url.pathname.startsWith('/api/connect/') && !url.pathname.startsWith('/api/bridge/')) {
 			socket.destroy()
@@ -170,22 +172,48 @@ export async function startHttpServer(opts: StartOptions): Promise<RunningServer
 		wss.handleUpgrade(request, socket, head, (ws) => {
 			handleSocket(url, ws, runtime)
 		})
-	})
+	}
+	httpServer.on('upgrade', onUpgrade)
+	v6Server.on('upgrade', onUpgrade)
 
-	await new Promise<void>((resolve, reject) => {
-		httpServer.once('error', reject)
-		httpServer.listen(opts.port ?? 0, '127.0.0.1', () => resolve())
-	})
+	await listen(httpServer, opts.port ?? 0, '127.0.0.1')
 	const address = httpServer.address()
 	const port = typeof address === 'object' && address ? address.port : opts.port ?? 0
-	origin = `http://127.0.0.1:${port}`
+	// Tool URLs and the canvas bootstrap use this name. A numeric loopback
+	// address is what the VPN forwards to its own proxy.
+	origin = `http://localhost:${port}`
+	// localhost often resolves to ::1 first. A v4-only socket makes that
+	// connection fail, and the client dials again.
+	let v6Listening = false
+	try {
+		await listen(v6Server, port, '::1')
+		v6Listening = true
+	} catch {
+		v6Server.close()
+	}
 
 	return {
 		port,
 		origin,
 		runtime,
-		close: () => shutdown(httpServer, wss, runtime),
+		close: () => shutdown(httpServer, wss, runtime, v6Listening ? [v6Server] : []),
 	}
+}
+
+function listen(server: Server, port: number, host: string) {
+	return new Promise<void>((resolve, reject) => {
+		const onError = (error: Error) => {
+			server.off('listening', onListening)
+			reject(error)
+		}
+		const onListening = () => {
+			server.off('error', onError)
+			resolve()
+		}
+		server.once('error', onError)
+		server.once('listening', onListening)
+		server.listen(port, host)
+	})
 }
 
 function handleSocket(url: URL, ws: WebSocket, runtime: Runtime) {
@@ -265,7 +293,17 @@ function publicOrigin(req: Request, fallback: string) {
 	const host = forwarded(req, 'x-forwarded-host') || req.get('host')
 	if (!host) return fallback
 	const proto = forwarded(req, 'x-forwarded-proto') || 'http'
-	return `${proto}://${host}`
+	// VPN bypass lists include the name localhost and still send 127.0.0.1
+	// and ::1 into the proxy. The canvas then opens its socket on an address
+	// the proxy drops, and the page reconnects.
+	return `${proto}://${loopbackName(host)}`
+}
+
+function loopbackName(host: string) {
+	if (host.startsWith('127.0.0.1')) return `localhost${host.slice('127.0.0.1'.length)}`
+	if (host === '[::1]') return 'localhost'
+	if (host.startsWith('[::1]:')) return `localhost${host.slice('[::1]'.length)}`
+	return host
 }
 
 function loadBuiltCanvas(): string {
@@ -280,13 +318,19 @@ function loadBuiltCanvas(): string {
 	return `<!doctype html><html><head><meta charset="utf-8"><title>tldraw</title></head><body><p>Canvas bundle is missing. Run npm run build.</p></body></html>`
 }
 
-async function shutdown(httpServer: Server, wss: WebSocketServer, runtime: Runtime) {
+async function shutdown(httpServer: Server, wss: WebSocketServer, runtime: Runtime, extras: Server[]) {
 	await runtime.close()
 	for (const client of wss.clients) client.close()
 	wss.close()
-	const closed = new Promise<void>((resolve, reject) => {
-		httpServer.close((error) => (error ? reject(error) : resolve()))
-	})
-	httpServer.closeAllConnections()
+	const servers = [httpServer, ...extras]
+	const closed = Promise.all(
+		servers.map(
+			(server) =>
+				new Promise<void>((resolve, reject) => {
+					server.close((error) => (error ? reject(error) : resolve()))
+				}),
+		),
+	)
+	for (const server of servers) server.closeAllConnections()
 	await closed
 }

@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict'
+import { connect as connectNet } from 'node:net'
 import { mkdtemp, rm } from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
@@ -31,7 +32,36 @@ test('the canvas origin follows the proxy that forwarded the request', async () 
 			headers: { 'x-forwarded-host': '127.0.0.1:8791', 'x-forwarded-proto': 'http' },
 		})
 		const html = await response.text()
-		assert.match(html, /http:\/\/127\.0\.0\.1:8791/)
+		assert.match(html, /http:\/\/localhost:8791/)
+		assert.doesNotMatch(html, /127\.0\.0\.1:8791/)
+	} finally {
+		await stop(server, dir)
+	}
+})
+
+test('the page opened on 127.0.0.1 tells the canvas to use localhost', async () => {
+	const { dir, server } = await start()
+	try {
+		const response = await fetch(`http://127.0.0.1:${server.port}/`)
+		const html = await response.text()
+		assert.match(html, new RegExp(`http://localhost:${server.port}`))
+		assert.doesNotMatch(html, new RegExp(`http://127\\.0\\.0\\.1:${server.port}`))
+	} finally {
+		await stop(server, dir)
+	}
+})
+
+test('localhost on ::1 reaches the same server', async () => {
+	const { dir, server } = await start()
+	try {
+		await new Promise<void>((resolve, reject) => {
+			const socket = connectNet({ host: '::1', port: server.port })
+			socket.once('connect', () => {
+				socket.end()
+				resolve()
+			})
+			socket.once('error', reject)
+		})
 	} finally {
 		await stop(server, dir)
 	}

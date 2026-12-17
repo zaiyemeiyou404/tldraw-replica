@@ -54,14 +54,14 @@
 
 | 点 | 官方 | 本复刻 |
 | --- | --- | --- |
-| MCP | `https://codex-app.tldraw.xyz/mcp` | `http://127.0.0.1:8791/mcp`，另有 stdio。`GET /mcp` 返回 405 |
+| MCP | `https://codex-app.tldraw.xyz/mcp` | `http://localhost:8791/mcp`，另有 stdio。用 localhost，避免 VPN 把 `127.0.0.1` 送进代理 |
 | 插件 id | `app-6ab242dbeb5c8191ba5277534ef0c570` | `tldraw-local`，避免和官方插件抢同一个 id |
 | 作者 | tldraw | `local replica`。显示名仍是 tldraw，这样技能触发词不变。图标是几何图形，不是官方标志 |
 | 资源 | 官方托管的 MCP App | `ui://tldraw/canvas.html`，单文件 HTML，CSP 的 connect / resource 域是本服务 origin 加 `blob:` |
 | 侧栏协议 | `ui/update-model-context`、`ui/message`、`ui/request-display-mode`、tool-input | 用 `@modelcontextprotocol/ext-apps` 的同样几项。模型上下文每 2 秒更新：打开的白板、页、选区、是否只读 |
 | 没有 MCP Apps 的宿主 | 侧栏即画布 | 必须打开 `open_board` 返回的 localhost 页面，否则 `exec` 会一直等到超时 |
 
-HTTP 用无会话的 streamable HTTP（每个请求一个 `McpServer`，共享同一个 `Runtime`）。`GET` 和 `DELETE /mcp` 返回 405，`Allow: POST`。`notifications/initialized` 得到 202 之后，客户端会再开一条 `GET` 来听服务端消息。除了 405，任何状态都会被当成可恢复的 SSE；这条流一旦结束，客户端就按 1 秒起的退避再连。注释流也会结束：8791 前面的代理把第一个小分块转发后就关掉上游。POST 只回显客户端自己带来的 `Mcp-Session-Id`，没有就不发。服务端不建会话表。`tools` 和 `resources` 的 `listChanged` 为 false。POST 用 JSON 正文。画布页面认 `X-Forwarded-Host` 和 `X-Forwarded-Proto`。Express 的 host 设成 `0.0.0.0` 只是为了关掉 SDK 默认的「只允许 localhost Origin」中间件，否则 Codex 沙箱 iframe 的 Origin 会被 403。套接字仍然只绑 `127.0.0.1`。代价是本机上任意网页都能调用这个 API。没有做 `TLDRAW_EXTRA_ORIGINS` 白名单。
+HTTP 用无会话的 streamable HTTP（每个请求一个 `McpServer`，共享同一个 `Runtime`）。客户端地址是 `http://localhost:8791/mcp`。VPN 绕过名单里有 `localhost`，没有 `127.0.0.1`；写成数字地址时握手进的是代理，代理把连接拆掉，客户端就再连。服务同时听 `127.0.0.1` 和 `::1`。页面里的 `127.0.0.1` 和 `[::1]` 会改写成 `localhost`，画布的 WebSocket 走同一条绕过。`GET` 和 `DELETE /mcp` 返回 405，`Allow: POST`。POST 只回显客户端自己带来的 `Mcp-Session-Id`，没有就不发。服务端不建会话表。`tools` 和 `resources` 的 `listChanged` 为 false。POST 用 JSON 正文。画布页面认 `X-Forwarded-Host` 和 `X-Forwarded-Proto`。Express 的 host 设成 `0.0.0.0` 只是为了关掉 SDK 默认的「只允许 localhost Origin」中间件，否则 Codex 沙箱 iframe 的 Origin 会被 403。套接字只绑环回地址。代价是本机上任意网页都能调用这个 API。没有做 `TLDRAW_EXTRA_ORIGINS` 白名单。
 
 同步房间用 `InMemorySyncStorage`，不用 `better-sqlite3`，这样 Windows 上不必编译原生模块。
 
