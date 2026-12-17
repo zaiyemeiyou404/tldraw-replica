@@ -128,14 +128,13 @@ export async function startHttpServer(opts: StartOptions): Promise<RunningServer
 		}
 	})
 
-	// Stateless streamable HTTP. The proxy in front of this port keeps one
-	// upstream GET open. A 405, or a stream that sends nothing and then
-	// closes, is a dropped connection, so the proxy dials again and the
-	// client stays in reconnect. GET writes a comment immediately and keeps
-	// writing one, and it stays open until the proxy itself disconnects.
-	// POST is one JSON body. GPT does not send Mcp-Session-Id back, so a
-	// missing id is echoed only when the client supplied it.
-	const listeners = new Set<ReturnType<typeof setInterval>>()
+	// Stateless streamable HTTP. After notifications/initialized, the client
+	// opens GET /mcp. Any status other than 405 is a live server-message
+	// stream: when that stream ends, the client schedules another GET. A
+	// comment stream still ends — the proxy in front of 8791 closes it after
+	// the first chunk — so the client reconnects. 405 is the status both
+	// Codex and the TypeScript client treat as "no SSE, do not retry".
+	// POST is one JSON body. Echo Mcp-Session-Id only when the client sent it.
 	app.post('/mcp', async (req, res) => {
 		const mcp = createMcpServer(host)
 		const transport = new NodeStreamableHTTPServerTransport({
@@ -157,7 +156,7 @@ export async function startHttpServer(opts: StartOptions): Promise<RunningServer
 			}
 		}
 	})
-	app.get('/mcp', (req, res) => holdListener(req, res, listeners))
+	app.get('/mcp', methodNotAllowed)
 	app.delete('/mcp', methodNotAllowed)
 
 	const httpServer = createHttpServer(app)
@@ -185,7 +184,7 @@ export async function startHttpServer(opts: StartOptions): Promise<RunningServer
 		port,
 		origin,
 		runtime,
-		close: () => shutdown(httpServer, wss, runtime, listeners),
+		close: () => shutdown(httpServer, wss, runtime),
 	}
 }
 
@@ -248,29 +247,6 @@ function echoSessionId(res: Response, sessionId: string | undefined) {
 	}) as typeof res.writeHead
 }
 
-const LISTENER_KEEPALIVE_MS = 5_000
-
-function holdListener(req: Request, res: Response, listeners: Set<ReturnType<typeof setInterval>>) {
-	res.writeHead(200, {
-		'Content-Type': 'text/event-stream',
-		'Cache-Control': 'no-cache, no-transform',
-		Connection: 'keep-alive',
-		'X-Accel-Buffering': 'no',
-	})
-	res.write(': connected\n\n')
-	const timer = setInterval(() => {
-		if (res.writableEnded || res.destroyed) return
-		res.write(': keepalive\n\n')
-	}, LISTENER_KEEPALIVE_MS)
-	listeners.add(timer)
-	const stop = () => {
-		clearInterval(timer)
-		listeners.delete(timer)
-	}
-	req.on('aborted', stop)
-	res.on('close', stop)
-}
-
 function methodNotAllowed(_req: Request, res: Response) {
 	res.status(405).set('Allow', 'POST').json({
 		jsonrpc: '2.0',
@@ -304,14 +280,7 @@ function loadBuiltCanvas(): string {
 	return `<!doctype html><html><head><meta charset="utf-8"><title>tldraw</title></head><body><p>Canvas bundle is missing. Run npm run build.</p></body></html>`
 }
 
-async function shutdown(
-	httpServer: Server,
-	wss: WebSocketServer,
-	runtime: Runtime,
-	listeners: Set<ReturnType<typeof setInterval>>,
-) {
-	for (const timer of listeners) clearInterval(timer)
-	listeners.clear()
+async function shutdown(httpServer: Server, wss: WebSocketServer, runtime: Runtime) {
 	await runtime.close()
 	for (const client of wss.clients) client.close()
 	wss.close()

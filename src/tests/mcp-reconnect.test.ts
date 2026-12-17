@@ -37,7 +37,7 @@ test('the canvas origin follows the proxy that forwarded the request', async () 
 	}
 })
 
-test('GET /mcp stays open and writes a comment before the proxy would reconnect', async () => {
+test('GET /mcp is 405 so the client does not reconnect a dropped SSE stream', async () => {
 	const { dir, server } = await start()
 	try {
 		const started = Date.now()
@@ -48,22 +48,20 @@ test('GET /mcp stays open and writes a comment before the proxy would reconnect'
 				'mcp-session-id': 'stale-session',
 				'mcp-protocol-version': '2025-11-25',
 			},
+			signal: AbortSignal.timeout(1000),
 		})
-		assert.equal(response.status, 200)
-		assert.match(response.headers.get('content-type') ?? '', /text\/event-stream/)
-		const reader = response.body?.getReader()
-		assert.ok(reader)
-		const first = await reader.read()
-		assert.equal(first.done, false)
-		assert.match(new TextDecoder().decode(first.value), /: connected/)
+		const body = (await response.json()) as { error?: { message?: string } }
+		assert.equal(response.status, 405)
+		assert.equal(response.headers.get('allow'), 'POST')
+		assert.match(body.error?.message ?? '', /Method not allowed/)
 		assert.ok(Date.now() - started < 1000)
-		await reader.cancel()
 
 		const probe = await fetch(`${server.origin}/mcp`, {
 			method: 'GET',
 			headers: { accept: '*/*' },
+			signal: AbortSignal.timeout(1000),
 		})
-		assert.equal(probe.status, 200)
+		assert.equal(probe.status, 405)
 		await probe.body?.cancel()
 	} finally {
 		await stop(server, dir)
