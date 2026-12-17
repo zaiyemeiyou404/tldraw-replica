@@ -1,8 +1,10 @@
-import { createServer as createHttpServer, type Server } from 'node:http'
+import { randomUUID } from 'node:crypto'
+import { createServer as createHttpServer, type IncomingMessage, type Server } from 'node:http'
+import type { Duplex } from 'node:stream'
 import { readFileSync, existsSync } from 'node:fs'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
-import express, { type Request } from 'express'
+import express, { type Request, type Response } from 'express'
 import cors from 'cors'
 import { WebSocketServer, type WebSocket } from 'ws'
 import { createMcpExpressApp } from '@modelcontextprotocol/express'
@@ -128,9 +130,22 @@ export async function startHttpServer(opts: StartOptions): Promise<RunningServer
 		}
 	})
 
-	app.all('/mcp', async (req, res) => {
+	// Stateless streamable HTTP. After notifications/initialized, the client
+	// opens GET /mcp. Any status other than 405 is a live server-message
+	// stream: when that stream ends, the client schedules another GET. A
+	// comment stream still ends — the proxy in front of 8791 closes it after
+	// the first chunk — so the client reconnects. 405 is the status both
+	// Codex and the TypeScript client treat as "no SSE, do not retry".
+	// POST is one JSON body. initialize always returns one Mcp-Session-Id.
+	// Later responses echo that id only when the client sends it back, so a
+	// client that omits the header does not see a new id on every call.
+	app.post('/mcp', async (req, res) => {
 		const mcp = createMcpServer(host)
-		const transport = new NodeStreamableHTTPServerTransport({ sessionIdGenerator: undefined })
+		const transport = new NodeStreamableHTTPServerTransport({
+			sessionIdGenerator: undefined,
+			enableJsonResponse: true,
+		})
+		echoSessionId(res, sessionForRequest(req))
 		res.on('close', () => {
 			transport.close().catch(() => {})
 			mcp.close().catch(() => {})
@@ -145,10 +160,13 @@ export async function startHttpServer(opts: StartOptions): Promise<RunningServer
 			}
 		}
 	})
+	app.get('/mcp', methodNotAllowed)
+	app.delete('/mcp', methodNotAllowed)
 
 	const httpServer = createHttpServer(app)
+	const v6Server = createHttpServer(app)
 	const wss = new WebSocketServer({ noServer: true })
-	httpServer.on('upgrade', (request, socket, head) => {
+	const onUpgrade = (request: IncomingMessage, socket: Duplex, head: Buffer) => {
 		const url = new URL(request.url ?? '/', origin)
 		if (!url.pathname.startsWith('/api/connect/') && !url.pathname.startsWith('/api/bridge/')) {
 			socket.destroy()
@@ -157,22 +175,49 @@ export async function startHttpServer(opts: StartOptions): Promise<RunningServer
 		wss.handleUpgrade(request, socket, head, (ws) => {
 			handleSocket(url, ws, runtime)
 		})
-	})
+	}
+	httpServer.on('upgrade', onUpgrade)
+	v6Server.on('upgrade', onUpgrade)
 
-	await new Promise<void>((resolve, reject) => {
-		httpServer.once('error', reject)
-		httpServer.listen(opts.port ?? 0, '127.0.0.1', () => resolve())
-	})
+	await listen(httpServer, opts.port ?? 0, '127.0.0.1')
 	const address = httpServer.address()
 	const port = typeof address === 'object' && address ? address.port : opts.port ?? 0
+	// Advertise the address family the client can dial without DNS. The name
+	// localhost is often ::1 first, and a proxy that only owns 127.0.0.1:8791
+	// leaves that IPv6 socket empty.
 	origin = `http://127.0.0.1:${port}`
+	// localhost often resolves to ::1 first. A v4-only socket makes that
+	// connection fail, and the client dials again.
+	let v6Listening = false
+	try {
+		await listen(v6Server, port, '::1')
+		v6Listening = true
+	} catch {
+		v6Server.close()
+	}
 
 	return {
 		port,
 		origin,
 		runtime,
-		close: () => shutdown(httpServer, wss, runtime),
+		close: () => shutdown(httpServer, wss, runtime, v6Listening ? [v6Server] : []),
 	}
+}
+
+function listen(server: Server, port: number, host: string) {
+	return new Promise<void>((resolve, reject) => {
+		const onError = (error: Error) => {
+			server.off('listening', onListening)
+			reject(error)
+		}
+		const onListening = () => {
+			server.off('error', onError)
+			resolve()
+		}
+		server.once('error', onError)
+		server.once('listening', onListening)
+		server.listen(port, host)
+	})
 }
 
 function handleSocket(url: URL, ws: WebSocket, runtime: Runtime) {
@@ -214,10 +259,59 @@ export function injectBootstrap(html: string, origin: string, library: Pick<Boar
 	return html.slice(0, at) + bootstrap + html.slice(at)
 }
 
+function sessionIdFor(req: Request): string | undefined {
+	const raw = req.headers['mcp-session-id']
+	const value = (Array.isArray(raw) ? raw[0] : raw)?.trim()
+	return value || undefined
+}
+
+function sessionForRequest(req: Request): string | undefined {
+	const incoming = sessionIdFor(req)
+	if (incoming) return incoming
+	return isInitialize(req.body) ? randomUUID() : undefined
+}
+
+function isInitialize(body: unknown): boolean {
+	const messages = Array.isArray(body) ? body : [body]
+	return messages.some((message) => {
+		if (!message || typeof message !== 'object') return false
+		return (message as { method?: unknown }).method === 'initialize'
+	})
+}
+
+function echoSessionId(res: Response, sessionId: string | undefined) {
+	if (!sessionId) return
+	const writeHead = res.writeHead.bind(res) as (...args: unknown[]) => Response
+	res.writeHead = ((...args: unknown[]) => {
+		const headers = args[args.length - 1]
+		if (headers && typeof headers === 'object' && !Array.isArray(headers)) {
+			;(headers as Record<string, unknown>)['mcp-session-id'] = sessionId
+		} else {
+			res.setHeader('mcp-session-id', sessionId)
+		}
+		return writeHead(...args)
+	}) as typeof res.writeHead
+}
+
+function methodNotAllowed(_req: Request, res: Response) {
+	res.status(405).set('Allow', 'POST').json({
+		jsonrpc: '2.0',
+		error: { code: -32000, message: 'Method not allowed.' },
+		id: null,
+	})
+}
+
+function forwarded(req: Request, name: string): string | undefined {
+	const raw = req.headers[name]
+	const value = (Array.isArray(raw) ? raw[0] : raw)?.split(',')[0]?.trim()
+	return value || undefined
+}
+
 function publicOrigin(req: Request, fallback: string) {
-	const hostHeader = req.get('host')
-	if (!hostHeader) return fallback
-	return `http://${hostHeader}`
+	const host = forwarded(req, 'x-forwarded-host') || req.get('host')
+	if (!host) return fallback
+	const proto = forwarded(req, 'x-forwarded-proto') || 'http'
+	return `${proto}://${host}`
 }
 
 function loadBuiltCanvas(): string {
@@ -232,11 +326,19 @@ function loadBuiltCanvas(): string {
 	return `<!doctype html><html><head><meta charset="utf-8"><title>tldraw</title></head><body><p>Canvas bundle is missing. Run npm run build.</p></body></html>`
 }
 
-async function shutdown(httpServer: Server, wss: WebSocketServer, runtime: Runtime) {
+async function shutdown(httpServer: Server, wss: WebSocketServer, runtime: Runtime, extras: Server[]) {
 	await runtime.close()
 	for (const client of wss.clients) client.close()
 	wss.close()
-	await new Promise<void>((resolve, reject) => {
-		httpServer.close((error) => (error ? reject(error) : resolve()))
-	})
+	const servers = [httpServer, ...extras]
+	const closed = Promise.all(
+		servers.map(
+			(server) =>
+				new Promise<void>((resolve, reject) => {
+					server.close((error) => (error ? reject(error) : resolve()))
+				}),
+		),
+	)
+	for (const server of servers) server.closeAllConnections()
+	await closed
 }

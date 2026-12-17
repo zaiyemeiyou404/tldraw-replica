@@ -28,7 +28,7 @@
 
    也可以直接运行 `scripts\start-windows.ps1`，它会在缺少 `node_modules` 时先安装再构建并启动。
 
-3. 浏览器打开 [http://127.0.0.1:8791](http://127.0.0.1:8791)。这是白板目录。某块白板的地址形如 `http://127.0.0.1:8791/b/<boardId>`。
+3. 浏览器打开 [http://127.0.0.1:8787](http://127.0.0.1:8787)。这是白板目录。某块白板的地址形如 `http://127.0.0.1:8787/b/<boardId>`。
 
 4. 跑测试：
 
@@ -39,7 +39,9 @@
 
    或 `scripts\test-windows.ps1`。GitHub Actions 工作流 `.github/workflows/ci.yml` 在 Ubuntu 和 Windows 上跑同一套测试。
 
-默认端口是 **8791**（`TLDRAW_PORT` 或 `PORT` 可改）。白板目录默认是：
+默认端口是 **8787**（`TLDRAW_PORT` 或 `PORT` 可改）。插件地址是 `http://127.0.0.1:8787/mcp`。8791 是本机代理的入口，只听 IPv4。`localhost` 在不少系统上先解析到 `::1`，那个地址上没有代理，也没有这份服务，所以会连不上。确认服务在听：`curl --noproxy '*' http://127.0.0.1:8787/health` 应返回 `{"ok":true,"version":"1.1.0"}`。
+
+白板目录默认是：
 
 - Windows：`%USERPROFILE%\.tldraw-codex-plugin\boards`
 - 其他系统：`~/.tldraw-codex-plugin/boards`
@@ -59,14 +61,14 @@
 
 ## 在 Codex 里安装插件
 
-先让服务在 8791 端口跑起来（`npm start`）。Codex 的 `.mcp.json` 指向本机，不会自己拉起进程。
+先让服务在 8787 端口跑起来（`npm start`）。Codex 的 `.mcp.json` 指向本机，不会自己拉起进程。
 
 1. 把仓库里的 `plugin` 目录复制到 Codex 的插件目录，文件夹名可以用 `tldraw-local`。插件 id 是 `tldraw-local`，故意和官方的 `app-6ab242dbeb5c8191ba5277534ef0c570` 错开，两个可以同时装。
-2. 插件里有 `plugin.json`、`.app.json`、`.mcp.json`、`assets/icon.svg`、`skills/tldraw/SKILL.md`。`.mcp.json` 的地址是 `http://127.0.0.1:8791/mcp`。
+2. 插件里有 `plugin.json`、`.app.json`、`.mcp.json`、`assets/icon.svg`、`skills/tldraw/SKILL.md`。`.mcp.json` 的地址是 `http://127.0.0.1:8787/mcp`。
 3. 在 Codex 里启用该插件。技能名仍然是 `tldraw`，触发方式和官方技能相同；正文只在「白板在本机」这一点上改过，见 `COMPARISON_zh.md`。
-4. 让助手 `create_board`，再 `open_board`。侧栏能显示 MCP App 时会加载 `ui://tldraw/canvas.html`。侧栏连不上本机 WebSocket 时，打开工具返回的 `http://127.0.0.1:8791/b/...`。
+4. 让助手 `create_board`，再 `open_board`。侧栏能显示 MCP App 时会加载 `ui://tldraw/canvas.html`。侧栏连不上本机 WebSocket 时，打开工具返回的 `http://127.0.0.1:8787/b/...`。
 
-不想用插件目录时，可以把 `config/codex.config.toml` 里的片段合并进 Codex 配置，效果同样是连 `http://127.0.0.1:8791/mcp`。
+不想用插件目录时，可以把 `config/codex.config.toml` 里的片段合并进 Codex 配置，效果同样是连 `http://127.0.0.1:8787/mcp`。
 
 ## Cursor
 
@@ -78,7 +80,7 @@ Cursor 没有 MCP Apps 侧栏。用 stdio，进程自己起画布服务，`open_
 
 ## Hermes
 
-`config/hermes.yaml` 是一段要合并进 Hermes MCP 配置的示例：用 `node` 跑 `dist\cli.js stdio`。Hermes 各版本的键名可能是 `mcp_servers` 或别的字段，以你安装的版本文档为准；传输要是 stdio，或者在服务已经启动时改成 streamable HTTP，URL 为 `http://127.0.0.1:8791/mcp`。
+`config/hermes.yaml` 是一段要合并进 Hermes MCP 配置的示例：用 `node` 跑 `dist\cli.js stdio`。Hermes 各版本的键名可能是 `mcp_servers` 或别的字段，以你安装的版本文档为准；传输要是 stdio，或者在服务已经启动时改成 streamable HTTP，URL 为 `http://127.0.0.1:8787/mcp`。
 
 Hermes 和 Cursor 一样，画布要在浏览器里打开 `open_board` 返回的地址。`exec` 会等到那个页面连上。
 
@@ -101,7 +103,7 @@ Hermes 和 Cursor 一样，画布要在浏览器里打开 `open_board` 返回的
 
 ## 传输
 
-- **streamable HTTP**：`POST/GET/DELETE http://127.0.0.1:8791/mcp`。Codex 插件用这个。
+- **streamable HTTP**：`POST http://127.0.0.1:8787/mcp`。不使用 8791，那是代理端口。`initialize` 返回一个 `Mcp-Session-Id`，之后只在客户端把同一个 id 带回来时原样回显，不会每次换一个新的。`GET` 和 `DELETE` 返回 405。`initialize` 不宣告 `listChanged`。响应体是 JSON。
 - **stdio**：`node dist/cli.js stdio` 或 `npm run start:stdio`。stdio 进程同时在本机起 HTTP，用来提供画布和 WebSocket。日志在 stderr。
 
 画布资源 URI 是 `ui://tldraw/canvas.html`，MIME 为 `text/html;profile=mcp-app`。侧栏里可以请求 inline、pip、fullscreen。
